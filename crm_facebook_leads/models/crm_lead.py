@@ -267,10 +267,14 @@ class CrmLead(models.Model):
                 # only go back this far. Tune via the facebook.initial_sync_days param.
                 days = int(self.env['ir.config_parameter'].sudo().get_param(
                     'facebook.initial_sync_days', 30))
-                since_ts = int((datetime.utcnow() - timedelta(days=days)).timestamp())
+                # NOTE: utcnow() returns a NAIVE datetime, and .timestamp() then
+                # interprets it as LOCAL time -- silently wrong on any non-UTC host.
+                # Use an aware datetime so the epoch we send Meta is always correct.
+                since = datetime.now(timezone.utc) - timedelta(days=days)
+                since_ts = int(since.timestamp())
 
             _logger.info('--- Form %s | fetching leads created after %s',
-                         form.name, datetime.utcfromtimestamp(since_ts))
+                         form.name, datetime.fromtimestamp(since_ts, tz=timezone.utc))
 
             url = fb_api + form.id_facebook_form + "/leads"
             params = {
