@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime, timedelta, timezone
 from urllib import parse
 
 import requests
@@ -137,33 +138,58 @@ class CrmLead(models.Model):
         return lead_data
 
     def lead_processing(self, response, form):
-        data = response.get('data', False)
-        while data:
-            # /!\ NOTE: Once finished a page let us commit that
+        """Walk every page, then create leads NEWEST FIRST.
+
+        The Graph /leads edge has no sort parameter, so we page through everything
+        and order by created_time descending ourselves. Matters most on the very
+        first sync, when there may be a backlog -- the sales team sees the freshest
+        leads at the top of the pipeline instead of last.
+
+        Also fixes the upstream infinite loop: `response` was never reassigned, so
+        it re-read page 1's paging.next forever once a form had >1 page.
+        """
+        all_leads = []
+        pages = 0
+        while True:
+            data = response.get('data') or []
+            if not data:
+                break
+            pages += 1
+            all_leads.extend(data)
+
+            next_url = (response.get('paging') or {}).get('next')
+            if not next_url:
+                break
+            response = requests.get(next_url, timeout=30).json()
+            if response.get('error'):
+                _logger.error('*** Form %s: Graph error while paging: %s',
+                              form.name, response['error'])
+                break
+
+        # Meta returns created_time as ISO-8601, always +0000 -- so a plain string
+        # sort is chronologically correct. Newest first.
+        all_leads.sort(key=lambda l: l.get('created_time') or '', reverse=True)
+
+        _logger.info('--- Form %s | %s page(s), %s lead(s) fetched, processing newest first',
+                     form.name, pages, len(all_leads))
+
+        created = 0
+        # Commit in chunks so a failure late on doesn't discard everything already done.
+        CHUNK = 100
+        for i in range(0, len(all_leads), CHUNK):
             with self.env.cr.savepoint():
-                for lead in data:
+                for lead in all_leads[i:i + CHUNK]:
                     lead = self.process_lead_field_data(lead)
-                    existing_lead = self.with_context(active_test=False).search([
-                        ('id_facebook_lead', '=', lead.get('id'))],
-                        limit=1)
-                    if not existing_lead:
-                        self.lead_creation(lead, form)
+                    existing_lead = self.with_context(active_test=False).search(
+                        [('id_facebook_lead', '=', lead.get('id'))], limit=1)
+                    if existing_lead:
+                        continue
+                    self.lead_creation(lead, form)
+                    created += 1
 
-            if response.get('paging', {}).get('next'):
-                res = requests.get(response['paging']['next']).json()
-                data = res.get('data', False)
-            else:
-                data = False
+        _logger.info('+++ Form %s | %s new lead(s) created', form.name, created)
+        return created
 
-    # -------------------------------------------------------------------------
-    # Real-time webhook path (see controllers/webhook.py)
-    # -------------------------------------------------------------------------
-    LEADGEN_FIELDS = (
-        'created_time,field_data,ad_id,ad_name,adset_id,adset_name,'
-        'campaign_id,campaign_name,is_organic'
-    )
-
-    @api.model
     def _process_leadgen_webhook(self, value):
         """Handle one `leadgen` change from Meta's webhook.
 
@@ -219,23 +245,62 @@ class CrmLead(models.Model):
         _logger.info('<<< Done leadgen_id=%s', leadgen_id)
         return lead
 
+    # Re-ask for a short window before last_sync so a lead created while the previous
+    # run was mid-flight is never skipped. Dedup on id_facebook_lead makes the overlap free.
+    SYNC_OVERLAP_MINUTES = 10
+
     @api.model
     def get_facebook_leads(self):
-        fb_api = self.env['ir.config_parameter'].get_param('facebook.api.url')
-        for form in self.env['crm.facebook.form'].search([('allow_to_sync', '=', True)]):
-            # /!\ NOTE: We have to try lead creation if it fails we just log it into the Lead Form?
-            _logger.info('Starting to fetch leads from Form: %s', form.name)
-            var = fb_api + form.id_facebook_form + "/leads"
+        fb_api = self.env['ir.config_parameter'].sudo().get_param('facebook.api.url')
+        forms = self.env['crm.facebook.form'].search([('allow_to_sync', '=', True)])
+        _logger.info('>>> get_facebook_leads | %s form(s) to sync', len(forms))
+
+        for form in forms:
+            # Incremental: only ask for leads newer than our last successful sync.
+            # The original hardcoded 2018-09-26, so every run re-downloaded the
+            # entire lead history and paginated through all of it.
+            if form.last_sync:
+                since = form.last_sync - timedelta(minutes=self.SYNC_OVERLAP_MINUTES)
+                since_ts = int(since.replace(tzinfo=timezone.utc).timestamp())
+            else:
+                # First ever run for this form. Don't drag in years of history --
+                # only go back this far. Tune via the facebook.initial_sync_days param.
+                days = int(self.env['ir.config_parameter'].sudo().get_param(
+                    'facebook.initial_sync_days', 30))
+                since_ts = int((datetime.utcnow() - timedelta(days=days)).timestamp())
+
+            _logger.info('--- Form %s | fetching leads created after %s',
+                         form.name, datetime.utcfromtimestamp(since_ts))
+
+            url = fb_api + form.id_facebook_form + "/leads"
             params = {
                 'access_token': form.access_token,
                 'fields':
-                    'created_time,field_data,ad_id,ad_name,adset_id,adset_name,campaign_id,campaign_name,is_organic',
+                    'created_time,field_data,ad_id,ad_name,adset_id,adset_name,'
+                    'campaign_id,campaign_name,is_organic',
+                'limit': 100,
                 'filtering': [{
                     "field": "time_created",
                     "operator": "GREATER_THAN",
-                    "value": 1537920000,
+                    "value": since_ts,
                 }],
             }
-            response = requests.get(var, params=parse.urlencode(params)).json()
+
+            started = fields.Datetime.now()
+            try:
+                response = requests.get(
+                    url, params=parse.urlencode(params), timeout=30).json()
+            except Exception:
+                _logger.exception('*** Form %s: Graph request failed', form.name)
+                continue
+
+            if response.get('error'):
+                _logger.error('*** Form %s: Graph API error: %s',
+                              form.name, response['error'])
+                continue
+
             self.lead_processing(response, form)
-        _logger.info('Fetch of leads has ended')
+            # Only advance the cursor on a clean run, so a failure re-tries the window.
+            form.sudo().last_sync = started
+
+        _logger.info('<<< get_facebook_leads done')

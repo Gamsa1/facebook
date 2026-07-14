@@ -27,6 +27,11 @@ class CrmFacebookForm(models.Model):
     campaign_id = fields.Many2one('utm.campaign')
     source_id = fields.Many2one('utm.source')
     medium_id = fields.Many2one('utm.medium')
+    last_sync = fields.Datetime(
+        string='Last Sync', readonly=True,
+        help="Timestamp of the last successful lead fetch. The cron only asks "
+             "Facebook for leads created after this, instead of re-downloading "
+             "the entire history on every run.")
 
     def get_fields(self):
         self.mappings.unlink()

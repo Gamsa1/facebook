@@ -19,4 +19,12 @@
         <field name="value">CHANGE-ME-odoo-leadgen-verify-token</field>
     </record>
 
+
+    <!-- On a form's FIRST sync, how many days of lead history to pull.
+         Prevents dragging in years of backlog. Set to 3650 to import everything. -->
+    <record id="facebook_initial_sync_days" model="ir.config_parameter">
+        <field name="key">facebook.initial_sync_days</field>
+        <field name="value">30</field>
+    </record>
+
 </odoo>
